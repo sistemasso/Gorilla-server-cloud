@@ -30,7 +30,7 @@ const bannedUsers = new Set();
 const now = () => Date.now();
 // ---- Economia de banda (tudo ajustável por variável de ambiente) ----
 const PENV = (() => { try { return (typeof process !== 'undefined' && process.env) || {}; } catch { return {}; } })();
-const SNAP_EVERY = Math.max(1, Number(PENV.SNAP_EVERY || 2));   // snapshot a cada N ticks de 50ms (2 = 10/s; antes era 20/s)
+const SNAP_EVERY = Math.max(1, Number(PENV.SNAP_EVERY || 1));   // snapshot a cada N ticks de 50ms (1 = repassa cada pose assim que chega; mensagens de saída não contam na cota do Cloudflare)
 const FAR_DIST   = Number(PENV.FAR_DIST || 40);                 // acima disso o jogador é "longe"
 const FAR_EVERY  = Math.max(1, Number(PENV.FAR_EVERY || 2));    // longe = atualiza 1 a cada N snapshots (2 = 5/s)
 const ECHO_SELF  = PENV.ECHO_SELF === '1';                      // 1 = volta a mandar a própria pose pro dono (o cliente ignora, então fica 0)
