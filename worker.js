@@ -21,6 +21,9 @@ async function account(db,userId) {
   const {results:equipment}=await db.prepare('SELECT slot,item_id FROM equipment WHERE user_id=?').bind(userId).all();
   return {balance:wallet.balance,owned:inventory.map(row=>row.item_id),equipment:Object.fromEntries(equipment.map(row=>[row.slot,row.item_id]))};
 }
+// VERSÃO DO JOGO: some 1 a cada atualização (junto com CLIENT_VERSION no network.js). Clientes com versão menor veem o aviso de atualização.
+// GAME_UPDATE_URL: link pra baixar o APK novo (deixe '' pra o aviso só oferecer "recarregar a página").
+const GAME_VERSION = 2, GAME_UPDATE_URL = 'https://system-studio.itch.io/gorilla-sy-2';
 const players = new Map();
 const connections = new Map();
 const matches = new Map();
@@ -170,7 +173,7 @@ function join(p, area, mode, code) {
   while (members(base + ':' + index).length >= 10) index++;
   p.match = base + ':' + index; p.area = area; p.mode = mode;
   p.pose = null; p.material = 0; p.poseKey = ''; p.sent = new Map();
-  connections.get(p.id)?.send({type: 'welcome', id: p.id, match: p.match, area: p.area, mode: p.mode, players: members(p.match).filter(x => x.id !== p.id).map(pack), t: now()});
+  connections.get(p.id)?.send({type: 'welcome', version: GAME_VERSION, updateUrl: GAME_UPDATE_URL, id: p.id, match: p.match, area: p.area, mode: p.mode, players: members(p.match).filter(x => x.id !== p.id).map(pack), t: now()});
   sendMatch(p.match, {type: 'join', player: pack(p)}, p.id);
   updateGame(p.match);
   for (const old of ghosts.get(p.match)?.values() || []) connections.get(p.id)?.send(ghostMessage(old));      // quem entra depois já recebe o fantasma no ponto certo
