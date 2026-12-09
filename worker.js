@@ -29,10 +29,11 @@ const controllerByHost = new Map();
 const bannedUsers = new Set();
 const now = () => Date.now();
 // ---- Economia de banda (tudo ajustável por variável de ambiente) ----
-const SNAP_EVERY = Math.max(1, Number(process.env.SNAP_EVERY || 2));   // snapshot a cada N ticks de 50ms (2 = 10/s; antes era 20/s)
-const FAR_DIST   = Number(process.env.FAR_DIST || 40);                 // acima disso o jogador é "longe"
-const FAR_EVERY  = Math.max(1, Number(process.env.FAR_EVERY || 2));    // longe = atualiza 1 a cada N snapshots (2 = 5/s)
-const ECHO_SELF  = process.env.ECHO_SELF === '1';                      // 1 = volta a mandar a própria pose pro dono (o cliente ignora, então fica 0)
+const PENV = (() => { try { return (typeof process !== 'undefined' && process.env) || {}; } catch { return {}; } })();
+const SNAP_EVERY = Math.max(1, Number(PENV.SNAP_EVERY || 2));   // snapshot a cada N ticks de 50ms (2 = 10/s; antes era 20/s)
+const FAR_DIST   = Number(PENV.FAR_DIST || 40);                 // acima disso o jogador é "longe"
+const FAR_EVERY  = Math.max(1, Number(PENV.FAR_EVERY || 2));    // longe = atualiza 1 a cada N snapshots (2 = 5/s)
+const ECHO_SELF  = PENV.ECHO_SELF === '1';                      // 1 = volta a mandar a própria pose pro dono (o cliente ignora, então fica 0)
 const POS_Q = 100, FINGER_Q = 100;                                     // posições em 1 cm, dedos em 0.01
 let tickN = 0;
 
@@ -411,7 +412,7 @@ const api = {
       }
       return Response.json(await account(db,userId));
     }
-    if (path === '/api/status' && request.method === 'GET') return Response.json({ok: true, transport: 'websim-room', connections: players.size, matches: matches.size, portComplete: false, hardwareVerified: false});
+    if (path === '/api/status' && request.method === 'GET') return Response.json({ok: true, sql: env?.SQL, transport: 'websim-room', connections: players.size, matches: matches.size, portComplete: false, hardwareVerified: false});
     return Response.json({error: 'Not found'}, {status: 404});
   }
 };
@@ -470,7 +471,7 @@ export class GorillaRoom {
       this.attach(server, admin ? 'coolbean' : undefined);
       return new Response(null, { status: 101, webSocket: client });
     }
-    return api.fetch(request, { DB: this.DB });
+    return api.fetch(request, { DB: this.DB, SQL: !!this.ctx.storage.sql });
   }
 
   attach(ws, username) {
@@ -501,7 +502,7 @@ export class GorillaRoom {
   stopTick() { clearInterval(this.timer); this.timer = null; }
 }
 
-export default {
+const handler = {
   async fetch(request, env) {
     if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
     const path = new URL(request.url).pathname;
@@ -515,5 +516,12 @@ export default {
       return new Response(r.body, { status: r.status, headers });
     }
     return new Response('{"error":"Not found"}', { status: 404, headers: { ...CORS, 'content-type': 'application/json' } });
+  },
+};
+
+export default {
+  async fetch(request, env, ctx) {
+    try { return await handler.fetch(request, env, ctx); }
+    catch (e) { return new Response('gorilla error: ' + String((e && e.stack) || e), { status: 500, headers: { ...CORS, 'content-type': 'text/plain' } }); }
   },
 };
