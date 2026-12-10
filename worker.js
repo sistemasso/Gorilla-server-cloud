@@ -31,45 +31,66 @@ const controllers = new Map();
 const controllerByHost = new Map();
 const bannedUsers = new Set();
 const now = () => Date.now();
-// ================= SERVIDORES A (principal) e B (alternativo) =================
-// O MESMO arquivo roda nos dois servidores. No deploy, só esta constante muda:
+// ================= SERVIDORES A (principal), B (alternativo) e C (reserva) =================
+// O MESMO arquivo roda nos três servidores. No deploy, só esta constante muda:
 //   'A' -> servidor principal: comportamento de sempre, sem nenhuma restrição.
-//   'B' -> servidor alternativo: só aceita jogadores quando o A está VAZIO (0 conexões) ou FORA DO AR.
-// O B pergunta ao A por HTTP (GET /api/status). Isso NÃO abre WebSocket no A, então a consulta não conta como jogador.
-// Cada servidor é independente: o B nunca depende do A para funcionar, ele só consulta o A para decidir se abre.
+//   'B' -> alternativo: só aceita jogadores quando o A está VAZIO (0 conexões) ou FORA DO AR.
+//   'C' -> reserva:     só aceita jogadores quando o A E o B estão VAZIOS ou FORA DO AR.
+// Cada servidor consulta os de prioridade maior por HTTP (GET /api/status?lite=1). Isso NÃO abre WebSocket
+// neles, então a consulta não conta como jogador. Cada servidor é independente: nenhum depende dos outros
+// para funcionar, só os consulta para decidir se abre.
 const SERVER_ROLE = 'A';
-const PRIMARY_STATUS_URL = 'https://gorilla-server.kauahenriquefaraguttiporto.workers.dev/api/status';
-const PRIMARY_CACHE_MS = 5000;     // reaproveita a resposta do A (o A não é consultado a cada jogador que bate no B)
+const SERVER_URLS = {
+  A: 'https://gorilla-server.kauahenriquefaraguttiporto.workers.dev',
+  B: 'https://gorilla-server.brainsotore.workers.dev',
+  C: 'https://gorilla-server.COLOQUE-O-SUBDOMINIO-DO-C.workers.dev',   // <- troque pelo endereço real do C
+};
+const UPSTREAM = {A: [], B: ['A'], C: ['A', 'B']};   // quem tem prioridade sobre cada servidor
+const PRIMARY_CACHE_MS = 5000;     // reaproveita a resposta de cada servidor consultado (não consulta a cada jogador)
 const PRIMARY_TIMEOUT_MS = 3000;   // por tentativa
-const primaryCache = {at: 0, result: null, pending: null};
-async function askPrimary() {
-  for (let attempt = 0; attempt < 2; attempt++) {   // 2 tentativas: um soluço de rede não abre o B por engano
+const upstreamCache = new Map();   // id -> {at, result, pending}
+async function askServer(id) {
+  for (let attempt = 0; attempt < 2; attempt++) {   // 2 tentativas: um soluço de rede não abre o servidor por engano
     const controller = new AbortController(), timer = setTimeout(() => controller.abort(), PRIMARY_TIMEOUT_MS);
     try {
-      const response = await fetch(PRIMARY_STATUS_URL, {signal: controller.signal, headers: {'cache-control': 'no-cache'}});
+      const response = await fetch(SERVER_URLS[id] + '/api/status?lite=1', {signal: controller.signal, headers: {'cache-control': 'no-cache'}});
       if (response.ok) {
         const data = await response.json();
         const count = Number(data && data.connections);
         if (data && data.ok === true && Number.isInteger(count) && count >= 0) return {state: count === 0 ? 'empty' : 'active', players: count};
-        return {state: 'unknown', players: null};   // resposta estranha: por segurança o B NÃO abre
+        return {state: 'unknown', players: null};   // resposta estranha: por segurança NÃO abre
       }
     } catch (error) { /* sem resposta: tenta de novo */ } finally { clearTimeout(timer); }
     if (attempt === 0) await new Promise(resolve => setTimeout(resolve, 300));
   }
-  return {state: 'down', players: null};            // as 2 tentativas falharam: o A está fora do ar / inacessível
+  return {state: 'down', players: null};            // as 2 tentativas falharam: fora do ar / inacessível
 }
-// {open, state, players}. state: 'self' (este é o A) | 'empty' | 'down' (B abre) | 'active' | 'unknown' (B fecha)
-async function checkPrimary() {
-  if (SERVER_ROLE !== 'B') return {open: true, state: 'self', players: null};
-  if (primaryCache.result && now() - primaryCache.at < PRIMARY_CACHE_MS) return primaryCache.result;
-  if (!primaryCache.pending) {
-    primaryCache.pending = askPrimary().then(result => {
-      primaryCache.result = {...result, open: result.state === 'empty' || result.state === 'down'};
-      primaryCache.at = now();
-      return primaryCache.result;
-    }).finally(() => { primaryCache.pending = null; });
+function askServerCached(id) {
+  let entry = upstreamCache.get(id);
+  if (!entry) { entry = {at: 0, result: null, pending: null}; upstreamCache.set(id, entry); }
+  if (entry.result && now() - entry.at < PRIMARY_CACHE_MS) return Promise.resolve(entry.result);
+  if (!entry.pending) {
+    entry.pending = askServer(id).then(result => { entry.result = result; entry.at = now(); return result; })
+      .finally(() => { entry.pending = null; });
   }
-  return primaryCache.pending;
+  return entry.pending;
+}
+// {open, state, players, by}. state: 'self' (este é o A) | 'empty' | 'down' (abre) | 'active' | 'unknown' (fecha)
+// Abre só se TODOS os servidores de prioridade maior estiverem 'empty' ou 'down'.
+async function checkPrimary() {
+  const ids = UPSTREAM[SERVER_ROLE] || [];
+  if (!ids.length) return {open: true, state: 'self', players: null, by: {}};
+  const results = await Promise.all(ids.map(askServerCached));
+  const by = Object.fromEntries(ids.map((id, i) => [id, results[i]]));
+  const states = results.map(r => r.state);
+  let state;
+  if (states.includes('active')) state = 'active';
+  else if (states.includes('unknown')) state = 'unknown';
+  else if (states.every(s => s === 'down')) state = 'down';
+  else state = 'empty';
+  const known = results.filter(r => Number.isInteger(r.players));
+  const players = known.length ? known.reduce((sum, r) => sum + r.players, 0) : null;
+  return {open: state === 'empty' || state === 'down', state, players, by};
 }
 // ---- Economia de banda (tudo ajustável por variável de ambiente) ----
 const PENV = (() => { try { return (typeof process !== 'undefined' && process.env) || {}; } catch { return {}; } })();
@@ -224,11 +245,11 @@ const room = {
     connections.set(conn.id, conn);
     const p = {id: conn.id, username: conn.username, name: conn.username || 'GORILLA', area: 'forest', mode: 'tag', queue: 'DEFAULT', color: [0,0,0], material: 0, pose: null, lastInput: 0, seq: 0, poseKey: '', sent: new Map(), bin: null, binSeq: -1, wantsBin: false};
     players.set(conn.id, p);
-    if (SERVER_ROLE === 'B') {   // B: só aceita se o A estiver vazio ou fora do ar. Até lá a conexão fica em espera e ignora mensagens.
+    if (SERVER_ROLE !== 'A') {   // B/C: só aceitam se os servidores de prioridade maior estiverem vazios ou fora do ar. Até lá a conexão fica em espera e ignora mensagens.
       p.gated = true;
       checkPrimary().then(gate => {
         if (!players.has(conn.id)) return;   // o jogador desistiu enquanto o B consultava o A
-        if (gate.open) { p.gated = false; conn.send({type: 'connected', id: conn.id, server: 'B', primary: gate.state}); return; }
+        if (gate.open) { p.gated = false; conn.send({type: 'connected', id: conn.id, server: SERVER_ROLE, primary: gate.state}); return; }
         conn.send({type: 'server-denied', reason: 'primary-active', primary: gate.state, primaryPlayers: gate.players});
         players.delete(conn.id); connections.delete(conn.id);
         setTimeout(() => { try { conn.close?.(); } catch (error) {} }, 250);   // dá tempo da mensagem chegar antes de fechar
@@ -416,7 +437,7 @@ const room = {
 };
 const api = {
   async fetch(request, env) {
-    const path = new URL(request.url).pathname;
+    const reqUrl = new URL(request.url), path = reqUrl.pathname;
     if (path === '/api/catalog' && request.method === 'GET') return Response.json(CATALOG);
     if (['/api/account','/api/purchase','/api/equip','/api/mod-grant','/api/passive-rocks'].includes(path)) {
       const userId=request.headers.get('x-websim-user-id');
@@ -468,8 +489,9 @@ const api = {
     }
     if (path === '/api/status' && request.method === 'GET') {
       const info = {ok: true, sql: env?.SQL, transport: 'websim-room', role: SERVER_ROLE, connections: players.size, matches: matches.size, portComplete: false, hardwareVerified: false};
-      if (SERVER_ROLE !== 'B') return Response.json({...info, joinable: true});
-      const gate = await checkPrimary();   // o B informa se está aberto agora (A vazio ou fora do ar)
+      // lite=1: só os números (usado por B/C para consultar outro servidor sem encadear consultas).
+      if (SERVER_ROLE === 'A' || reqUrl.searchParams.get('lite') === '1') return Response.json({...info, joinable: SERVER_ROLE === 'A' ? true : null});
+      const gate = await checkPrimary();   // B/C informam se estão abertos agora (prioridade maior vazia ou fora do ar)
       return Response.json({...info, joinable: gate.open, primary: {state: gate.state, players: gate.players}});
     }
     return Response.json({error: 'Not found'}, {status: 404});
