@@ -31,6 +31,46 @@ const controllers = new Map();
 const controllerByHost = new Map();
 const bannedUsers = new Set();
 const now = () => Date.now();
+// ================= SERVIDORES A (principal) e B (alternativo) =================
+// O MESMO arquivo roda nos dois servidores. No deploy, só esta constante muda:
+//   'A' -> servidor principal: comportamento de sempre, sem nenhuma restrição.
+//   'B' -> servidor alternativo: só aceita jogadores quando o A está VAZIO (0 conexões) ou FORA DO AR.
+// O B pergunta ao A por HTTP (GET /api/status). Isso NÃO abre WebSocket no A, então a consulta não conta como jogador.
+// Cada servidor é independente: o B nunca depende do A para funcionar, ele só consulta o A para decidir se abre.
+const SERVER_ROLE = 'A';
+const PRIMARY_STATUS_URL = 'https://gorilla-server.kauahenriquefaraguttiporto.workers.dev/api/status';
+const PRIMARY_CACHE_MS = 5000;     // reaproveita a resposta do A (o A não é consultado a cada jogador que bate no B)
+const PRIMARY_TIMEOUT_MS = 3000;   // por tentativa
+const primaryCache = {at: 0, result: null, pending: null};
+async function askPrimary() {
+  for (let attempt = 0; attempt < 2; attempt++) {   // 2 tentativas: um soluço de rede não abre o B por engano
+    const controller = new AbortController(), timer = setTimeout(() => controller.abort(), PRIMARY_TIMEOUT_MS);
+    try {
+      const response = await fetch(PRIMARY_STATUS_URL, {signal: controller.signal, headers: {'cache-control': 'no-cache'}});
+      if (response.ok) {
+        const data = await response.json();
+        const count = Number(data && data.connections);
+        if (data && data.ok === true && Number.isInteger(count) && count >= 0) return {state: count === 0 ? 'empty' : 'active', players: count};
+        return {state: 'unknown', players: null};   // resposta estranha: por segurança o B NÃO abre
+      }
+    } catch (error) { /* sem resposta: tenta de novo */ } finally { clearTimeout(timer); }
+    if (attempt === 0) await new Promise(resolve => setTimeout(resolve, 300));
+  }
+  return {state: 'down', players: null};            // as 2 tentativas falharam: o A está fora do ar / inacessível
+}
+// {open, state, players}. state: 'self' (este é o A) | 'empty' | 'down' (B abre) | 'active' | 'unknown' (B fecha)
+async function checkPrimary() {
+  if (SERVER_ROLE !== 'B') return {open: true, state: 'self', players: null};
+  if (primaryCache.result && now() - primaryCache.at < PRIMARY_CACHE_MS) return primaryCache.result;
+  if (!primaryCache.pending) {
+    primaryCache.pending = askPrimary().then(result => {
+      primaryCache.result = {...result, open: result.state === 'empty' || result.state === 'down'};
+      primaryCache.at = now();
+      return primaryCache.result;
+    }).finally(() => { primaryCache.pending = null; });
+  }
+  return primaryCache.pending;
+}
 // ---- Economia de banda (tudo ajustável por variável de ambiente) ----
 const PENV = (() => { try { return (typeof process !== 'undefined' && process.env) || {}; } catch { return {}; } })();
 const SNAP_EVERY = Math.max(1, Number(PENV.SNAP_EVERY || 1));   // snapshot a cada N ticks de 50ms (1 = repassa cada pose assim que chega; mensagens de saída não contam na cota do Cloudflare)
@@ -184,11 +224,22 @@ const room = {
     connections.set(conn.id, conn);
     const p = {id: conn.id, username: conn.username, name: conn.username || 'GORILLA', area: 'forest', mode: 'tag', queue: 'DEFAULT', color: [0,0,0], material: 0, pose: null, lastInput: 0, seq: 0, poseKey: '', sent: new Map(), bin: null, binSeq: -1, wantsBin: false};
     players.set(conn.id, p);
+    if (SERVER_ROLE === 'B') {   // B: só aceita se o A estiver vazio ou fora do ar. Até lá a conexão fica em espera e ignora mensagens.
+      p.gated = true;
+      checkPrimary().then(gate => {
+        if (!players.has(conn.id)) return;   // o jogador desistiu enquanto o B consultava o A
+        if (gate.open) { p.gated = false; conn.send({type: 'connected', id: conn.id, server: 'B', primary: gate.state}); return; }
+        conn.send({type: 'server-denied', reason: 'primary-active', primary: gate.state, primaryPlayers: gate.players});
+        players.delete(conn.id); connections.delete(conn.id);
+        setTimeout(() => { try { conn.close?.(); } catch (error) {} }, 250);   // dá tempo da mensagem chegar antes de fechar
+      }).catch(() => { try { conn.close?.(); } catch (error) {} });
+      return;
+    }
     conn.send({type: 'connected', id: conn.id});
   },
   onMessage(conn, message, room) {
     const p = players.get(conn.id);
-    if (!p || typeof message !== 'string' || message.length > 20000) return;
+    if (!p || p.gated || typeof message !== 'string' || message.length > 20000) return;
     let input;
     try { input = JSON.parse(message); } catch { return; }
     if (input.type === 'controller-host' && /^[a-f0-9]{32}$/.test(input.token || '')) {
@@ -415,7 +466,12 @@ const api = {
       }
       return Response.json(await account(db,userId));
     }
-    if (path === '/api/status' && request.method === 'GET') return Response.json({ok: true, sql: env?.SQL, transport: 'websim-room', connections: players.size, matches: matches.size, portComplete: false, hardwareVerified: false});
+    if (path === '/api/status' && request.method === 'GET') {
+      const info = {ok: true, sql: env?.SQL, transport: 'websim-room', role: SERVER_ROLE, connections: players.size, matches: matches.size, portComplete: false, hardwareVerified: false};
+      if (SERVER_ROLE !== 'B') return Response.json({...info, joinable: true});
+      const gate = await checkPrimary();   // o B informa se está aberto agora (A vazio ou fora do ar)
+      return Response.json({...info, joinable: gate.open, primary: {state: gate.state, players: gate.players}});
+    }
     return Response.json({error: 'Not found'}, {status: 404});
   }
 };
@@ -480,7 +536,7 @@ export class GorillaRoom {
   attach(ws, username) {
     ws.accept();
     const id = [...crypto.getRandomValues(new Uint8Array(6))].map(v => v.toString(16).padStart(2, '0')).join('');
-    const conn = { id, username, send: obj => { try { ws.send(JSON.stringify(obj)); } catch {} } };
+    const conn = { id, username, send: obj => { try { ws.send(JSON.stringify(obj)); } catch {} }, close: () => { try { ws.close(); } catch {} } };
     this.sockets.add(ws);
     ws.addEventListener('message', e => {
       if (typeof e.data !== 'string') return;
