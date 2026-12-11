@@ -44,8 +44,8 @@ const SERVER_URLS = {
   A: 'https://gorilla-server.kauahenriquefaraguttiporto.workers.dev',
   B: 'https://gorilla-server.brainsotore.workers.dev',
   C: 'https://gorilla-server.kauazinbuilds2.workers.dev',
-  D: '',   // <- endereço do D (preencha ANTES de publicar o E e o F)
-  E: '',   // <- endereço do E (preencha ANTES de publicar o F)
+  D: 'https://gorilla-server.kauazinbuilds1.workers.dev',
+  E: 'https://gorilla-server.sem-dialogo-sem-comunicao.workers.dev',
 };
 const UPSTREAM = {A: [], B: ['A'], C: ['A', 'B'], D: ['A', 'B', 'C'], E: ['A', 'B', 'C', 'D'], F: ['A', 'B', 'C', 'D', 'E']};   // quem tem prioridade sobre cada servidor
 const PRIMARY_CACHE_MS = 5000;     // reaproveita a resposta de cada servidor consultado (não consulta a cada jogador)
