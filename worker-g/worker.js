@@ -31,6 +31,12 @@ const controllers = new Map();
 const controllerByHost = new Map();
 const bannedUsers = new Set();
 const now = () => Date.now();
+// ================= HORA DE DESCANSO (horário de Brasília) =================
+// Das 22:00 às 7:00 o multiplayer fica desligado. Pra mudar o horário, troque os dois números.
+const DORME_AS = 22, ACORDA_AS = 7, FUSO = 'America/Sao_Paulo';
+const relogio = new Intl.DateTimeFormat('en-US', {timeZone: FUSO, hour: '2-digit', hourCycle: 'h23'});
+const dormindo = (data = new Date()) => { const h = Number(relogio.format(data)); return h >= DORME_AS || h < ACORDA_AS; };
+const AVISO_SONO = {type: 'server-denied', reason: 'sleeping', primary: 'sleeping', primaryPlayers: null, message: 'Servidores descansando. Voltam as 7:00.'};
 // ================= SERVIDORES A (principal), B (alternativo) e C (reserva) =================
 // O MESMO arquivo roda nos três servidores. No deploy, só esta constante muda:
 //   'A' -> servidor principal: comportamento de sempre, sem nenhuma restrição.
@@ -575,6 +581,7 @@ export class GorillaRoom {
     };
     ws.addEventListener('close', end);
     ws.addEventListener('error', end);
+    conn.dormir = () => { conn.send(AVISO_SONO); end(); setTimeout(conn.close, 250); };
     room.onConnect(conn);
     this.startTick();
   }
@@ -582,7 +589,7 @@ export class GorillaRoom {
   // O tick só roda enquanto há gente conectada: sala vazia = o objeto dorme e não gasta cota.
   startTick() {
     if (this.timer) return;
-    this.timer = setInterval(() => { try { room.onTick(); } catch (e) { console.error('tick', e); } }, room.tickMs || 50);
+    this.timer = setInterval(() => { try { if (dormindo()) { for (const c of [...connections.values()]) c.dormir(); return; } room.onTick(); } catch (e) { console.error('tick', e); } }, room.tickMs || 50);
   }
   stopTick() { clearInterval(this.timer); this.timer = null; }
 }
@@ -592,6 +599,16 @@ const handler = {
     if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
     const path = new URL(request.url).pathname;
     if (path === '/' || path === '/health') return new Response('gorilla server ok', { headers: { ...CORS, 'content-type': 'text/plain' } });
+    if (dormindo()) {
+      if (path === '/ws' && request.headers.get('Upgrade') === 'websocket') {
+        const [client, server] = Object.values(new WebSocketPair());
+        server.accept(); server.send(JSON.stringify(AVISO_SONO));
+        setTimeout(() => { try { server.close(); } catch {} }, 250);
+        return new Response(null, { status: 101, webSocket: client });
+      }
+      if (path === '/api/status') return Response.json({ ok: true, sql: true, transport: 'websim-room', role: SERVER_ROLE, connections: 0, matches: 0, portComplete: false, hardwareVerified: false, joinable: false, sleeping: true, primary: { state: 'sleeping', players: null } }, { headers: CORS });
+      if (path === '/api/passive-rocks') return Response.json({ error: AVISO_SONO.message }, { status: 503, headers: CORS });
+    }
     if (path === '/ws' || path.startsWith('/api/')) {
       const stub = env.ROOM.get(env.ROOM.idFromName('main'));
       const r = await stub.fetch(request);
